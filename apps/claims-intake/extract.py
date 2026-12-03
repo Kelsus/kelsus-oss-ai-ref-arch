@@ -39,6 +39,37 @@ SYSTEM = (
     "Use null for any field not present.")
 
 
+# Same output handling as apps/gateway/app.py (_strip_reasoning / _first_json), so
+# `make extract` parses a model's answer the way the benchmark path does.
+_THINK = re.compile(r"<think>.*?</think>", re.S)
+
+
+def _strip_reasoning(s):
+    if not s:                             # null content: reasoning spent the token budget
+        return ""
+    s = _THINK.sub("", s)
+    if "</think>" in s:                   # dangling close (opening tag never emitted)
+        s = s.split("</think>", 1)[1]
+    if "<think>" in s:                    # dangling open: truncated mid-reasoning
+        s = s.split("<think>", 1)[0]
+    return s.strip()
+
+
+def _first_json(s):
+    """First complete JSON object in s, or None (a greedy {.*} spans to the LAST '}')."""
+    dec = json.JSONDecoder()
+    i = s.find("{")
+    while i != -1:
+        try:
+            obj, _ = dec.raw_decode(s, i)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+        i = s.find("{", i + 1)
+    return None
+
+
 def pdf_text(path):
     return "\n".join((p.extract_text() or "") for p in PdfReader(path).pages)
 
@@ -56,8 +87,7 @@ def extract(text):
         headers={"content-type": "application/json"})
     with urllib.request.urlopen(req, timeout=120) as r:
         content = json.loads(r.read())["choices"][0]["message"]["content"]
-    m = re.search(r"\{.*\}", content, re.S)
-    return json.loads(m.group(0)) if m else {}
+    return _first_json(_strip_reasoning(content)) or {}
 
 
 def gold_view(g):
@@ -93,15 +123,22 @@ def main():
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 20
     ids = [f[:-5] for f in os.listdir(GOLD) if f.endswith(".json")][:n]
     hits = {f: 0 for f in FIELDS}
-    scored = 0
+    scored = failed = 0
     for cid in ids:
         pdf = os.path.join(FORMS, f"{cid}.pdf")
         if not os.path.exists(pdf):
             continue
         try:
-            pred = extract(pdf_text(pdf))
+            text = pdf_text(pdf)
+        except Exception as e:  # noqa: BLE001 — unreadable input is a data problem, not a model miss
+            print(f"  {cid}: unreadable PDF ({e})"); continue
+        # A failed extraction scores zero rather than leaving the denominator: dropping
+        # it graded the model on only the invoices it got through (bench/quality/score.py).
+        try:
+            pred, err = extract(text), None
         except Exception as e:  # noqa: BLE001
-            print(f"  {cid}: extract failed ({e})"); continue
+            pred, err = {}, e
+            failed += 1
         truth = gold_view(json.load(open(os.path.join(GOLD, f"{cid}.json"))))
         scored += 1
         ok = sum(match(f, pred.get(f), truth[f]) for f in FIELDS)
@@ -109,8 +146,10 @@ def main():
             hits[f] += match(f, pred.get(f), truth[f])
         # (Synthea gives same-patient claims shared UUID prefixes, so label by
         # index + the distinguishing tail rather than the prefix.)
-        print(f"  #{scored:02d} …{cid[-6:]}: {ok}/{len(FIELDS)} fields")
-    print(f"\n=== Field accuracy over {scored} invoices ===")
+        print(f"  #{scored:02d} …{cid[-6:]}: {ok}/{len(FIELDS)} fields"
+              + (f"  (extract failed: {err})" if err else ""))
+    print(f"\n=== Field accuracy over {scored} invoices"
+          + (f" ({failed} failed extraction, scored as 0)" if failed else "") + " ===")
     for f in FIELDS:
         print(f"  {f:16s} {hits[f]/scored*100:5.1f}%" if scored else f"  {f}: n/a")
     if scored:
